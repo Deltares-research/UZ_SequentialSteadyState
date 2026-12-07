@@ -7,12 +7,25 @@ implicit none
 integer, parameter :: NMAXSPU = 370
 integer, parameter :: NMAXRZ = 31
 
+    ! one-dimensional real array to be used for the tables in the database, flat structure
+    !
+    type :: t_memblock
+        count :: integer*8 = 0                               ! keeps track of the last added element
+        size  :: integer*8 = 0                               ! holds the total capacity
+        real(kind=hp), pointer :: data(:)                    ! one-dimensional data storage
+    contains
+        procedure, pass :: init =>  t_memblock_init          ! Allocate and Initialize 1-dimensional array
+        procedure, pass :: alloc => t_memblock_alloc         ! Allocate space on the 1-dimensional array for a 
+                                                             ! multi-dimensional table
+    end type
+
     ! database-set containing databases for a matrix of soiltype and rootzone depths
     ! database for a single soiltype and rootzone depth
     type :: t_databaseSet
         character(len=:),allocatable             :: unsa_path
-        real(kind=hp),    allocatable            :: rzdepth(:)
+        real(kind=hp),  ,allocatable             :: rzdepth(:)
         type(t_databaseptr), allocatable         :: dbs(:,:)             ! 2D-array of pointers to database instances
+        type(t_memblock)                         :: blk
         integer                                  :: nbox = 0
     contains
         procedure, pass :: readNCset => t_databaseSet_readNCset          ! Read database contents from netCDF4 files
@@ -29,18 +42,19 @@ integer, parameter :: NMAXRZ = 31
         real(kind=hp)                 :: ddpptb
         real(kind=hp)                 :: dpczsl
         real(kind=hp)                 :: dprzsl
-        integer         , allocatable :: igdc(:)
-        real(kind=hp)   , allocatable :: hbotb(:)
-        real(kind=hp)   , allocatable :: dpgwtb(:)
-        real(kind=hp)   , allocatable :: qmrtb(:,:)
-        real(kind=hp)   , allocatable :: svtb(:,:,:)
-        real(kind=hp)   , allocatable :: thetatb(:,:,:)
-        real(kind=hp)   , allocatable :: pheadtb(:,:,:)
-        real(kind=hp)   , allocatable :: ptb(:)
+        integer         , pointer     :: igdc(:) => null()
+        real(kind=hp)   , pointer     :: hbotb(:) => null()
+        real(kind=hp)   , pointer     :: dpgwtb(:) => null()
+        real(kind=hp)   , pointer     :: qmrtb(:,:) => null()
+        real(kind=hp)   , pointer     :: svtb(:,:,:) => null()
+        real(kind=hp)   , pointer     :: thetatb(:,:,:) => null()
+        real(kind=hp)   , pointer     :: pheadtb(:,:,:) => null()
+        real(kind=hp)   , pointer     :: ptb(:) => null()
     contains
         procedure, pass :: readNC => t_database_readNC          ! Read database contents from netCDF4 files
         procedure, pass :: openNC => t_database_openNC          ! open a database nc-file by path, spu and rootzone thickness
-        procedure, pass :: sigma2phi => t_database_sigma2phi    ! Lookup phi index in svtb-qmrtb*dtgw given index gamma and sigma
+        procedure, pass :: sigma2phi => t_database_sigma2phi    ! Lookup phi index in 
+                                                                ! svtb-qmrtb*dtgw given index gamma and sigma
         procedure, pass :: sv2phi => t_database_sv2phi          ! Lookup phi index in svtb given index gamma and sv
         procedure, pass :: dpgw2gamma => t_database_dpgw2gamma  ! groundwater depth to index gamma
         procedure, pass :: gamma2dpgw => t_database_gamma2dpgw  ! index gamma to groundwater depth
@@ -73,11 +87,40 @@ contains
     endif
     end function
 
-    function t_databaseSet_readNCset(dbset, unsa_path, select_spu) result (success)
+    function t_memblock_init(mb, s)                          !  Allocate and Initialize 1-dimensional array
+        class(t_memblock), intent(inout) :: mb
+        integer,           intent(in)    :: s
+        mb%count = 0
+    end function t_memblock_init
+
+    subroutine t_memblock_alloc(mb, lb, ub, ptr)
+        class(t_memblock), intent(inout) :: mb
+        integer,           intent(in)    :: lb(:)    ! lower bounds
+        integer,           intent(in)    :: ub(:)    ! upper bounds
+        real(kind=8),      pointer       :: ptr(:)
+        integer :: ndim
+        ndim = min(size(lb),size(ub))
+        n = 1
+        do idim=1,ndim
+           n = n * (ub(idim)-lb(idim)+1)
+        enddo
+        i0 = mb%count+1         ! first element in the buffer
+        i1 = i0 + n - 1         ! last element in the buffer
+        if (i1<=mb%size) then
+           ptr => mb%data(i0:i1)   ! pointer into buffer
+           mb%count = i1           ! update the pointer to the last element
+        else:
+           ptr => null()           ! allocation failed (todo: consider reallocation if not too time-consuming
+        endif
+    end subroutine alloc
+
+    function t_databaseSet_readNCset(dbset, unsa_path, select_spu, blk) result (success)
         logical :: success
         class(t_databaseSet), intent(inout) :: dbset
         character(*),         intent(in)    :: unsa_path
         logical, optional,    intent(in)    :: select_spu(:) ! logical array of selected soil types
+
+        blk,                  pointer       :: t_memblock 
     
         character(len=:), allocatable :: filname
         character(len=60) :: regel
@@ -113,6 +156,10 @@ contains
         else
            return ! unsuccesfull, missing rootzone depths table rootzones.txt
         endif
+
+
+        ! todo: estimate real memory use and set up a memory buffer
+
 
         ! read table contents from files
         do spu=1, NMAXSPU
@@ -249,14 +296,31 @@ contains
         ierr = nf90_get_att(ncid, NF90_GLOBAL, 'sl', sl)    ! soil type number
         ierr = nf90_get_att(ncid, NF90_GLOBAL, 'rz', rz)    ! rootzone depth number
     
-        ! allocate arrays in db
-        success = realloc(db%qmrtb, nxlig-1,    nuig,    nlip, nuip)
-        success = realloc(db%svtb,        1,     nxb, nxlig-1, nuig, nlip, nuip)
-        success = realloc(db%thetatb,     1,     nxb, nxlig-1, nuig, nlip, nuip)   ! theta at box resolution
-        success = realloc(db%pheadtb,     1,     nxb, nxlig-1, nuig, nlip, nuip)   ! phead at box resolution
-        success = realloc(db%hbotb,       0,     nxb)
-        success = realloc(db%igdc,  igdcmn,   igdcmx)
-        success = realloc(db%dpgwtb,nxlig-1,    nuig)   
+!        ! allocate arrays in db
+!        success = realloc(db%qmrtb, nxlig-1,    nuig,    nlip, nuip)
+!        success = realloc(db%svtb,        1,     nxb, nxlig-1, nuig, nlip, nuip)
+!        success = realloc(db%thetatb,     1,     nxb, nxlig-1, nuig, nlip, nuip)   ! theta at box resolution
+!        success = realloc(db%pheadtb,     1,     nxb, nxlig-1, nuig, nlip, nuip)   ! phead at box resolution
+!        success = realloc(db%hbotb,       0,     nxb)
+!        success = realloc(db%igdc,  igdcmn,   igdcmx)
+!        success = realloc(db%dpgwtb,nxlig-1,    nuig)   
+
+        ! try to reserve space for the db-arrays in the memory-block
+        if (mb%alloc(ptr,  (/nxlig-1,nlip/), (/nuig,nuip/)))      &  
+            db%qmrtb(nxlig-1:nuig,nlip:nuip) => ptr
+        if (mb%alloc(ptr,  (/1,nxlig-1,nlip/), (/nxb,nuig,nuip/)) &
+            db%svtb(nxlig-1:nuig,nlip:nuip) => ptr               
+        if (mb%alloc(ptr,  (/1,nxlig-1,nlip/), (/nxb,nuig,nuip/)) &
+            db%pheadtb(nxlig-1:nuig,nlip:nuip) => ptr
+        if (mb%alloc(ptr,  (/0/), (/nxb/))         &
+            db%hbotb(0:nxb) => ptr
+        if (mb%alloc(ptr,  (/igdcmn/), (/igdcmx/)) &
+            db%igdc(igdcmn:igdcmx) => ptr
+        if (mb%alloc(ptr,  (/nxlig-1/), (/nuig/))  &
+            db%dpgwtb(nxlig-1:nuig) => ptr
+
+        ! check which of these pointer members are still unassociated, then allocation failed
+        ! TODO
 
         ! initialize contents of all tables (for missing soiltypes)
         db%svtb = DMISS
